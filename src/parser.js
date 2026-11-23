@@ -1,4 +1,13 @@
 const POW10=Array.from({length:23},(_,i)=>10**i);
+function parseDurationSeconds(str){
+  if(!str)return 0;
+  let sec=0,hit=false;
+  for(const [,n,u] of str.matchAll(/(\d+(?:\.\d+)?)\s*([dhms])/gi)){
+    hit=true;const v=+n,k=u.toLowerCase();
+    sec+=k==='d'?v*86400:k==='h'?v*3600:k==='m'?v*60:v;
+  }
+  return hit?Math.round(sec):0;
+}
 // Bambu / Marlin extrusion parsing. Auxiliary moves remain available for optional display,
 // but are explicitly identified so they need not affect model bounds or animation time.
 export function parse(text) {
@@ -7,6 +16,13 @@ export function parse(text) {
   let flushing=false, wiping=false, tower=false;
   const segments=[], layers=new Map(), debts=new Float64Array(256), retracts=[];
   let lastSeg=null;
+  const metaChunk=text.length>131072?text.slice(0,65536)+'\n'+text.slice(-65536):text;
+  const timeMatch=metaChunk.match(/^;\s*model printing time\s*:\s*([^;\r\n]+)/im)
+    ||metaChunk.match(/;\s*total estimated time\s*:\s*([^;\r\n]+)/im)
+    ||metaChunk.match(/^;\s*estimated printing time[^=\r\n]*=\s*([^\r\n]+)/im);
+  const printSeconds=timeMatch?parseDurationSeconds(timeMatch[1]):0;
+  const lhMatch=metaChunk.match(/^;\s*layer_height\s*=\s*([\d.]+)/im);
+  let headerLayerHeight=lhMatch&&+lhMatch[1]>0?+lhMatch[1]:0;
   const colorLine=text.match(/^;\s*filament_colou?r\s*=\s*([^\r\n]*)/im);
   const colors=colorLine ? colorLine[1].split(';').map(c=>/^#[\da-f]{6}(?:[\da-f]{2})?$/i.test(c.trim()) ? c.trim().slice(0,7) : null) : [];
   const area=text.match(/^;\s*printable_area\s*=\s*([^\r\n]+)/im);
@@ -143,7 +159,11 @@ export function parse(text) {
     x=nx;y=ny;z=nz;
   }
   if(!segments.length)throw Error('没有找到有效挤出路径，请导入切片后的 G-code。');
-  return {segments,retracts,colors,layers:layers.size,total,modelTotal,bed};
+  if(!headerLayerHeight){
+    const sampleSeg=segments.find(s=>!s.auxiliary&&s.layerIndex>0)||segments.find(s=>!s.auxiliary)||segments[0];
+    headerLayerHeight=sampleSeg?.height||.2;
+  }
+  return {segments,retracts,colors,layers:layers.size,total,modelTotal,bed,layerHeight:headerLayerHeight,printSeconds};
 }
 function pointChordDistance(p,a,b){
   const abx=b[0]-a[0],aby=b[1]-a[1],abz=b[2]-a[2],apx=p[0]-a[0],apy=p[1]-a[1],apz=p[2]-a[2];
@@ -195,7 +215,7 @@ export function pack(result) {
     if(f===undefined){f=features.length;features.push(r.feature);featureIds.set(r.feature,f);}
     rint[i*2]=r.tool;rint[i*2+1]=f;
   }
-  return {packed:{num,int,rnum,rint,features},colors:result.colors,layers:result.layers,total:result.total,modelTotal:result.modelTotal,bed:result.bed};
+  return {packed:{num,int,rnum,rint,features},colors:result.colors,layers:result.layers,total:result.total,modelTotal:result.modelTotal,bed:result.bed,layerHeight:result.layerHeight,printSeconds:result.printSeconds};
 }
 export function transferables(data){const p=data.packed;return [p.num.buffer,p.int.buffer,p.rnum.buffer,p.rint.buffer];}
 export function unpack(data) {

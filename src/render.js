@@ -2,19 +2,15 @@ import * as THREE from 'three';
 import {EffectComposer} from 'three/addons/postprocessing/EffectComposer.js';
 import {RenderPass} from 'three/addons/postprocessing/RenderPass.js';
 import {GTAOPass} from 'three/addons/postprocessing/GTAOPass.js';
-import {UnrealBloomPass} from 'three/addons/postprocessing/UnrealBloomPass.js';
 import {FullScreenQuad} from 'three/addons/postprocessing/Pass.js';
 
 function halton(i,b){let f=1,r=0;while(i>0){f/=b;r+=f*(i%b);i=Math.floor(i/b);}return r;}
 const SEQUENCE=Array.from({length:256},(_,i)=>{
  const k=i+1;
- // Pixel jitter spans ±1 px with Gaussian weights (σ≈0.42 px): a slightly
- // wider-than-box reconstruction filter that removes layer-line moiré.
  const jx=(halton(k,2)-.5)*2,jy=(halton(k,3)-.5)*2;
  const weight=Math.exp(-(jx*jx+jy*jy)/(2*.42*.42));
  const lr=Math.sqrt(halton(k,5)),la=halton(k,7)*Math.PI*2;
- const dr=Math.sqrt(halton(k,11)),da=halton(k,13)*Math.PI*2;
- return {jx,jy,weight,light:[lr*Math.cos(la),lr*Math.sin(la)],lens:[dr*Math.cos(da),dr*Math.sin(da)]};
+ return {jx,jy,weight,light:[lr*Math.cos(la),lr*Math.sin(la)]};
 });
 
 const accumulateMaterial=new THREE.RawShaderMaterial({
@@ -24,44 +20,77 @@ const accumulateMaterial=new THREE.RawShaderMaterial({
  depthTest:false,depthWrite:false,
 });
 
+// uLook: 0 = 自然柔润 (balanced blend of AgX highlight rolloff + clean white point + calm saturation),
+//        1 = 清透低反差 (softer contrast & lower saturation, easy on the eyes),
+//        2 = 明快鲜亮 (crisper contrast without harsh neon clipping).
 const presentMaterial=new THREE.RawShaderMaterial({
- uniforms:{tDiffuse:{value:null},toneMappingExposure:{value:1},uVignette:{value:.2},uAspect:{value:1.6},uSeed:{value:0}},
+ uniforms:{
+  tDiffuse:{value:null},
+  toneMappingExposure:{value:1},
+  uLook:{value:0},
+  uSeed:{value:0},
+  uTransparent:{value:0},
+  uDither:{value:1},
+ },
  vertexShader:`precision highp float;attribute vec3 position;attribute vec2 uv;varying vec2 vUv;void main(){vUv=uv;gl_Position=vec4(position.xy,0.,1.);}`,
  fragmentShader:`precision highp float;
- uniform sampler2D tDiffuse;uniform float uVignette;uniform float uAspect;uniform float uSeed;varying vec2 vUv;
+ uniform sampler2D tDiffuse;uniform float uLook;uniform float uSeed;uniform float uTransparent;uniform float uDither;varying vec2 vUv;
  #include <tonemapping_pars_fragment>
  #include <colorspace_pars_fragment>
  float h(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
  void main(){
   vec4 c=texture2D(tDiffuse,vUv);
-  #if defined(AGX_TONE_MAPPING)
-   c.rgb=AgXToneMapping(c.rgb);
-  #elif defined(NEUTRAL_TONE_MAPPING)
-   c.rgb=NeutralToneMapping(c.rgb);
-  #elif defined(ACES_FILMIC_TONE_MAPPING)
-   c.rgb=ACESFilmicToneMapping(c.rgb);
-  #endif
-  c=sRGBTransferOETF(c);
-  vec2 d=(vUv-.5)*vec2(uAspect,1.);c.rgb*=1.-uVignette*smoothstep(.12,.95,dot(d,d)*1.35);
-  // Triangular dither keeps dark gradients from banding in H.264.
-  c.rgb+=(h(gl_FragCoord.xy+uSeed)+h(gl_FragCoord.yx*1.37+uSeed)-1.)/255.;
-  gl_FragColor=vec4(c.rgb,1.);
+  float a=uTransparent>.5?clamp(c.a,0.,1.):1.;
+  if(uTransparent>.5&&a>1e-4)c.rgb/=a;
+  vec3 agx=AgXToneMapping(c.rgb);
+  vec3 neu=NeutralToneMapping(c.rgb);
+  vec3 col;
+  if(uLook<.5){
+   // Natural studio: eliminates AgX's gray veil while taming Neutral's harsh contrast & neon saturation.
+   col=mix(agx,neu,.52);
+   col=clamp((col-.012)*1.035,0.,1.);
+   float luma=dot(col,vec3(.2126,.7152,.0722));
+   col=mix(vec3(luma),col,.88);
+  }else if(uLook<1.5){
+   // Soft low-contrast: airy shadows and calm pastel-friendly saturation.
+   col=mix(agx,neu,.38);
+   col=pow(clamp(col,0.,1.),vec3(.95));
+   float luma=dot(col,vec3(.2126,.7152,.0722));
+   col=mix(vec3(luma),col,.80);
+  }else{
+   // Crisp showcase: clean bright whites with controlled chroma.
+   col=mix(agx,neu,.68);
+   col=clamp((col-.018)*1.06,0.,1.);
+   float luma=dot(col,vec3(.2126,.7152,.0722));
+   col=mix(vec3(luma),col,.94);
+  }
+  vec4 outCol=sRGBTransferOETF(vec4(max(col,0.),1.));
+  if(uTransparent<.5){
+   outCol.rgb+=uDither*(h(gl_FragCoord.xy+uSeed)+h(gl_FragCoord.yx*1.37+uSeed)-1.)/255.;
+   gl_FragColor=vec4(outCol.rgb,1.);
+  }else{
+   gl_FragColor=vec4(outCol.rgb*a,a);
+  }
  }`,
  depthTest:false,depthWrite:false,
 });
 
 export function createPipeline(renderer,scene,camera){
- const composer=new EffectComposer(renderer);composer.renderToScreen=false;
- composer.addPass(new RenderPass(scene,camera));
- // GTAO has built-in Poisson denoise and stays stable on fine layer geometry.
- const ao=new GTAOPass(scene,camera,1,1);ao.updateGtaoMaterial({radius:.35,distanceExponent:1.5,thickness:1.2,scale:1,samples:16});ao.blendIntensity=.5;ao.pdRings=3;composer.addPass(ao);
- const bloom=new UnrealBloomPass(new THREE.Vector2(256,256),.5,.5,.9);bloom.enabled=false;composer.addPass(bloom);
- const rtOptions={type:THREE.HalfFloatType,depthBuffer:false,minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter};
+ const rtBase={type:THREE.HalfFloatType,minFilter:THREE.LinearFilter,magFilter:THREE.LinearFilter};
+ const composer=new EffectComposer(renderer,new THREE.WebGLRenderTarget(1,1,{...rtBase,depthBuffer:true}));
+ composer.renderToScreen=false;
+ const renderPass=new RenderPass(scene,camera);renderPass.clearAlpha=0;
+ composer.addPass(renderPass);
+ // Subtle built-in GTAO grounds crevices and contact shadows automatically without UI clutter.
+ const ao=new GTAOPass(scene,camera,1,1);
+ ao.updateGtaoMaterial({radius:3.8,distanceExponent:1.45,thickness:3.4,scale:1.1,samples:16});
+ ao.blendIntensity=.48;ao.pdRings=3;composer.addPass(ao);
+ const rtOptions={...rtBase,depthBuffer:false};
  const accum=[new THREE.WebGLRenderTarget(1,1,rtOptions),new THREE.WebGLRenderTarget(1,1,rtOptions)];
  const accQuad=new FullScreenQuad(accumulateMaterial),outQuad=new FullScreenQuad(presentMaterial);
- let current=0,weightSum=0,cssW=1,cssH=1,toneKey=null;
- const savedPos=new THREE.Vector3(),savedQuat=new THREE.Quaternion(),right=new THREE.Vector3(),up=new THREE.Vector3(),lightBase=new THREE.Vector3(),lightU=new THREE.Vector3(),lightV=new THREE.Vector3();
- const options={dof:false,aperture:0,focus:new THREE.Vector3(),light:null,lightRadius:0,vignette:.2};
+ let current=0,weightSum=0,cssW=1,cssH=1;
+ const lightBase=new THREE.Vector3(),lightU=new THREE.Vector3(),lightV=new THREE.Vector3();
+ const options={light:null,lightRadius:0,look:0,transparent:false,dither:1};
 
  function setSize(w,h,pixelRatio){
   cssW=w;cssH=h;composer.setPixelRatio(pixelRatio);composer.setSize(w,h);
@@ -69,16 +98,14 @@ export function createPipeline(renderer,scene,camera){
   for(const t of accum)t.setSize(iw,ih);
   weightSum=0;
  }
+ function setHighQualityAO(high){
+  ao.updateGtaoMaterial({samples:high?28:16});
+  ao.pdRings=high?4:3;
+ }
  /** Render one jittered sample and fold it into the running weighted mean. */
  function renderSample(index){
-  const s=index===0?{jx:0,jy:0,weight:1,light:[0,0],lens:[0,0]}:SEQUENCE[(index-1)%SEQUENCE.length];
+  const s=index===0?{jx:0,jy:0,weight:1,light:[0,0]}:SEQUENCE[(index-1)%SEQUENCE.length];
   if(index===0)weightSum=0;
-  savedPos.copy(camera.position);savedQuat.copy(camera.quaternion);
-  if(options.dof&&options.aperture>0&&index>0){
-   camera.matrixWorld.extractBasis(right,up,new THREE.Vector3());
-   camera.position.addScaledVector(right,s.lens[0]*options.aperture).addScaledVector(up,s.lens[1]*options.aperture);
-   camera.lookAt(options.focus);
-  }
   camera.setViewOffset(cssW,cssH,s.jx,s.jy,cssW,cssH);
   const light=options.light;
   if(light&&options.lightRadius>0&&index>0){
@@ -89,23 +116,22 @@ export function createPipeline(renderer,scene,camera){
   }
   composer.render();
   if(light&&options.lightRadius>0&&index>0)light.position.copy(lightBase);
-  camera.clearViewOffset();camera.position.copy(savedPos);camera.quaternion.copy(savedQuat);camera.updateMatrixWorld();
+  camera.clearViewOffset();camera.updateMatrixWorld();
   const alpha=s.weight/(weightSum+s.weight);weightSum+=s.weight;
   accumulateMaterial.uniforms.tPrev.value=accum[current].texture;accumulateMaterial.uniforms.tNew.value=composer.readBuffer.texture;accumulateMaterial.uniforms.uAlpha.value=alpha;
   const next=1-current;renderer.setRenderTarget(accum[next]);accQuad.render(renderer);renderer.setRenderTarget(null);current=next;
  }
  function present(seed=0){
-  if(toneKey!==renderer.toneMapping){
-   toneKey=renderer.toneMapping;presentMaterial.defines={};
-   if(toneKey===THREE.AgXToneMapping)presentMaterial.defines.AGX_TONE_MAPPING='';
-   else if(toneKey===THREE.NeutralToneMapping)presentMaterial.defines.NEUTRAL_TONE_MAPPING='';
-   else if(toneKey===THREE.ACESFilmicToneMapping)presentMaterial.defines.ACES_FILMIC_TONE_MAPPING='';
-   presentMaterial.needsUpdate=true;
-  }
-  const u=presentMaterial.uniforms;u.tDiffuse.value=accum[current].texture;u.toneMappingExposure.value=renderer.toneMappingExposure;u.uVignette.value=options.vignette;u.uAspect.value=cssW/cssH;u.uSeed.value=seed%997;
+  const u=presentMaterial.uniforms;
+  u.tDiffuse.value=accum[current].texture;
+  u.toneMappingExposure.value=renderer.toneMappingExposure;
+  u.uLook.value=options.look;
+  u.uSeed.value=seed%997;
+  u.uTransparent.value=options.transparent?1:0;
+  u.uDither.value=options.dither;
+  renderer.setClearColor(0x000000,0);
   renderer.setRenderTarget(null);outQuad.render(renderer);
  }
- return {composer,ao,bloom,options,setSize,renderSample,present,
-  /** Full-quality still: `samples` jittered passes, then display. */
+ return {composer,ao,options,setSize,setHighQualityAO,renderSample,present,
   renderFrame(samples,seed){for(let i=0;i<samples;i++)renderSample(i);present(seed);}};
 }

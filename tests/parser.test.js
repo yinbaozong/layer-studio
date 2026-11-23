@@ -53,6 +53,7 @@ const realFile=new URL('../小船_PLA_42m30s.gcode',import.meta.url);
 test('provided Bambu boat has 240 model layers and 180 mm bed', {skip:!existsSync(realFile)},()=>{
  const r=parse(readFileSync(realFile,'utf8'));
  assert.equal(r.layers,240);assert.equal(r.bed.width,180);assert.equal(r.bed.depth,180);
+ assert.equal(r.layerHeight,.2);assert.equal(r.printSeconds,36*60+34);
  const model=r.segments.filter(s=>!s.auxiliary);
  const bounds=model.reduce((box,s)=>{for(const p of [s.a,s.b])for(let i=0;i<3;i++){box.min[i]=Math.min(box.min[i],p[i]);box.max[i]=Math.max(box.max[i],p[i]);}return box;},{min:[Infinity,Infinity,Infinity],max:[-Infinity,-Infinity,-Infinity]});
  assert.ok(Math.abs(bounds.max[0]-bounds.min[0]-59.6)<.1);
